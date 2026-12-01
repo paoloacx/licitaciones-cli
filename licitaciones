@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Paolo AC
+# Distribuido bajo MIT. El texto completo va en LICENSE.
+
+"""licitaciones — las licitaciones publicadas en la Plataforma de Contratación
+del Sector Público, desde el terminal.
+
+    licitaciones ultimas [--paginas N] [filtros]
+    licitaciones buscar TEXTO [--paginas N] [filtros]
+    licitaciones detalle ID [--paginas N]
+
+Todas aceptan --json o --csv.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import hashlib
+import http.cookiejar
+import json
+import os
+import socket
+import ssl
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+FEED = "https://contrataciondelestado.es/sindicacion/sindicacion_643/licitacionesPerfilesContratanteCompleto3.atom"
+ATOM = "{http://www.w3.org/2005/Atom}"
+UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+PAGINAS_POR_DEFECTO = 1
+PAGINAS_MAXIMAS = 20
+CACHE_MINUTOS = 10
+CACHE_MAXIMA = 10
+
+# listas oficiales de códigos (CODICE): estado, tipo de contrato y procedimiento
+ESTADOS = {
+    "PRE": "Anuncio previo",
+    "PUB": "En plazo",
+    "EV": "Pendiente de adjudicación",
+    "ADJ": "Adjudicada",
+    "RES": "Resuelta",
+    "ANUL": "Anulada",
+}
+TIPOS = {
+    "1": "Suministros",
+    "2": "Servicios",
+    "3": "Obras",
+    "7": "Administrativo especial",
+    "8": "Privado",
+    "21": "Gestión de servicios públicos",
+    "22": "Concesión de servicios",
+    "31": "Concesión de obras públicas",
+    "32": "Concesión de obras",
+    "40": "Colaboración público-privada",
+    "50": "Patrimonial",
+}
+PROCEDIMIENTOS = {
+    "1": "Abierto",
+    "2": "Restringido",
+    "3": "Negociado sin publicidad",
+    "4": "Negociado con publicidad",
+    "5": "Diálogo competitivo",
+    "6": "Contrato menor",
+    "7": "Derivado de acuerdo marco",
+    "8": "Concurso de proyectos",
+    "9": "Abierto simplificado",
+    "10": "Asociación para la innovación",
+    "11": "Derivado de asociación para la innovación",
+    "12": "Sistema dinámico de adquisición",
+    "13": "Licitación con negociación",
+    "100": "Normas internas",
+    "999": "Otros",
+}
+
+COLUMNAS = ["fecha", "id", "importe", "estado", "plazo", "tipo", "organo", "titulo"]
+ANCHOS_TEXTO = {"organo": 34, "titulo": 62}
+
+
+class ErrorLicitaciones(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# utilidades
+# --------------------------------------------------------------------------
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def limpio(texto):
+    return " ".join((texto or "").split())
+
+
+def sin_acentos(texto):
+    desc = unicodedata.normalize("NFKD", str(texto))
+    return "".join(c for c in desc if not unicodedata.combining(c)).casefold().strip()
+
+
+def local(etiqueta):
+    return etiqueta.rsplit("}", 1)[-1]
+
+
+def primero(nodo, nombre):
+    for c in nodo.iter():
+        if c is not nodo and local(c.tag) == nombre:
+            return c
+    return None
+
+
+def texto(nodo, nombre):
+    """Texto del primer descendiente con ese nombre."""
+    encontrado = primero(nodo, nombre)
+    return limpio(encontrado.text) if encontrado is not None and encontrado.text else ""
+
+
+def numero(texto_bruto):
+    try:
+        return float(str(texto_bruto).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
+
+def codigo_legible(codigo, tabla):
+    return tabla.get(codigo, codigo or "")
+
+
+def hoy():
+    return dt.date.today()
+
+
+# --------------------------------------------------------------------------
+# descarga
+# --------------------------------------------------------------------------
+
+
+CABECERAS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+    "Accept-Encoding": "identity",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+
+def contexto():
+    """El servidor no manda la cadena de certificados completa (falta el
+    intermedio de la FNMT), así que no se puede verificar. Solo se leen datos
+    públicos y no se envía nada."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def abridor():
+    """Con cookies, porque el cortafuegos de la plataforma pone una y redirige."""
+    jarron = http.cookiejar.CookieJar()
+    return urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jarron), urllib.request.HTTPSHandler(context=contexto())
+    )
+
+
+def rechazado(cuerpo):
+    return b"Request Rejected" in cuerpo[:600] or b"<html" in cuerpo[:200].lower()
+
+
+def carpeta_cache():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    ruta = os.path.join(base, "licitaciones")
+    try:
+        os.makedirs(ruta, exist_ok=True)
+    except OSError:
+        return None
+    return ruta
+
+
+def cache_leer(url):
+    carpeta = carpeta_cache()
+    if not carpeta:
+        return None
+    nombre = os.path.join(carpeta, hashlib.sha1(url.encode()).hexdigest() + ".atom")
+    try:
+        edad = time.time() - os.path.getmtime(nombre)
+        if edad > CACHE_MINUTOS * 60:
+            return None
+        with open(nombre, "rb") as fichero:
+            return fichero.read(), edad
+    except OSError:
+        return None
+
+
+def cache_guardar(url, cuerpo):
+    carpeta = carpeta_cache()
+    if not carpeta:
+        return
+    nombre = os.path.join(carpeta, hashlib.sha1(url.encode()).hexdigest() + ".atom")
+    try:
+        with open(nombre, "wb") as fichero:
+            fichero.write(cuerpo)
+        ficheros = [
+            os.path.join(carpeta, f) for f in os.listdir(carpeta) if f.endswith(".atom")
+        ]
+        ficheros.sort(key=os.path.getmtime)
+        for viejo in ficheros[:-CACHE_MAXIMA]:
+            os.remove(viejo)
+    except OSError:
+        pass
+
+
+def bajar(url, usar_cache=True, veces=3):
+    if usar_cache:
+        guardado = cache_leer(url)
+        if guardado:
+            return guardado[0]
+    ultimo = None
+    for intento in range(veces):
+        try:
+            pedido = urllib.request.Request(url, headers=CABECERAS)
+            with abridor().open(pedido, timeout=180) as respuesta:
+                cuerpo = respuesta.read()
+            if rechazado(cuerpo):
+                raise ErrorLicitaciones(
+                    "la plataforma ha rechazado la petición por exceso de consultas "
+                    "(cortafuegos). Espera unos minutos y vuelve a probar; si sigue igual, "
+                    "abre la web en el navegador. Las copias ya descargadas siguen sirviendo."
+                )
+            # se guarda siempre: --sin-cache solo evita reutilizar la copia
+            cache_guardar(url, cuerpo)
+            return cuerpo
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise ErrorLicitaciones("esa página del feed ya no está en el servidor")
+            ultimo = ErrorLicitaciones("el servidor respondió {}".format(exc.code))
+            if exc.code < 500:
+                raise ultimo
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
+            ultimo = ErrorLicitaciones("no se pudo descargar el feed: {}".format(exc))
+        time.sleep(1 + intento)
+    raise ultimo or ErrorLicitaciones("descarga fallida")
+
+
+def siguiente_pagina(raiz):
+    for enlace in raiz.findall(ATOM + "link"):
+        if enlace.get("rel") == "next":
+            return enlace.get("href")
+    return None
+
+
+def leer_paginas(cuantas, usar_cache=True):
+    """Devuelve las entradas del feed, siguiendo el enlace 'next'."""
+    cuantas = max(1, min(cuantas, PAGINAS_MAXIMAS))
+    entradas = []
+    url = FEED
+    vistos = set()
+    for numero_pagina in range(cuantas):
+        try:
+            raiz = ET.fromstring(bajar(url, usar_cache))
+        except ET.ParseError:
+            raise ErrorLicitaciones("el feed llegó cortado o no es XML")
+        pagina = raiz.findall(ATOM + "entry")
+        if not pagina:
+            break
+        fechas = sorted(limpio(e.findtext(ATOM + "updated") or "") for e in pagina)
+        log(
+            "página {}: {} licitaciones ({} → {})".format(
+                numero_pagina + 1, len(pagina), fechas[0][:16].replace("T", " "), fechas[-1][:16].replace("T", " ")
+            )
+        )
+        for entrada in pagina:
+            ficha = normalizar(entrada)
+            if ficha["id"] in vistos:
+                continue
+            vistos.add(ficha["id"])
+            entradas.append(ficha)
+        siguiente = siguiente_pagina(raiz)
+        if not siguiente:
+            break
+        url = siguiente
+    return entradas
+
+
+# --------------------------------------------------------------------------
+# lectura de cada licitación
+# --------------------------------------------------------------------------
+
+
+def normalizar(entrada):
+    estado_nodo = primero(entrada, "ContractFolderStatus")
+    ficha = {
+        "id": texto(entrada, "ContractFolderID"),
+        "titulo": limpio(entrada.findtext(ATOM + "title") or "") or texto(entrada, "Name"),
+        "actualizado": limpio(entrada.findtext(ATOM + "updated") or ""),
+        "fecha": "",
+        "organo": "",
+        "nif": "",
+        "ciudad": "",
+        "lugar": "",
+        "importe": None,
+        "importe_iva": None,
+        "estado": "",
+        "tipo": "",
+        "procedimiento": "",
+        "cpv": "",
+        "plazo": "",
+        "hora_limite": "",
+        "adjudicatario": "",
+        "importe_adjudicado": None,
+        "enlace": "",
+    }
+    if ficha["actualizado"]:
+        ficha["fecha"] = ficha["actualizado"][:16].replace("T", " ")
+    for enlace in entrada.findall(ATOM + "link"):
+        if enlace.get("href"):
+            ficha["enlace"] = enlace.get("href")
+            break
+    if estado_nodo is None:
+        return ficha
+
+    partido = primero(estado_nodo, "LocatedContractingParty")
+    if partido is not None:
+        ficha["organo"] = texto(partido, "Name")
+        ficha["ciudad"] = texto(partido, "CityName")
+        for identificacion in partido.iter():
+            if local(identificacion.tag) == "ID" and identificacion.get("schemeName") == "NIF":
+                ficha["nif"] = limpio(identificacion.text)
+                break
+
+    ficha["estado"] = texto(estado_nodo, "ContractFolderStatusCode")
+    ficha["procedimiento"] = texto(estado_nodo, "ProcedureCode")
+
+    proyecto = primero(estado_nodo, "ProcurementProject")
+    if proyecto is not None:
+        ficha["tipo"] = texto(proyecto, "TypeCode")
+        ficha["lugar"] = texto(proyecto, "CountrySubentity")
+        presupuesto = {}
+        for nodo in proyecto.iter():
+            nombre = local(nodo.tag)
+            if nombre in ("TaxExclusiveAmount", "TotalAmount", "EstimatedOverallContractAmount") and nodo.text:
+                presupuesto.setdefault(nombre, numero(nodo.text))
+        ficha["importe"] = presupuesto.get("TaxExclusiveAmount") or presupuesto.get(
+            "EstimatedOverallContractAmount"
+        )
+        ficha["importe_iva"] = presupuesto.get("TotalAmount")
+        cpvs = [limpio(c.text) for c in proyecto.iter() if local(c.tag) == "ItemClassificationCode" and c.text]
+        ficha["cpv"] = cpvs[0] if cpvs else ""
+
+    plazo_nodo = primero(estado_nodo, "TenderSubmissionDeadlinePeriod")
+    if plazo_nodo is not None:
+        ficha["plazo"] = texto(plazo_nodo, "EndDate")
+        ficha["hora_limite"] = texto(plazo_nodo, "EndTime")[:5]
+
+    resultado = primero(estado_nodo, "TenderResult")
+    if resultado is not None:
+        ficha["adjudicatario"] = texto(resultado, "Name")
+        for nodo in resultado.iter():
+            if local(nodo.tag) == "PayableAmount" and nodo.text:
+                ficha["importe_adjudicado"] = numero(nodo.text)
+                break
+    return ficha
+
+
+# --------------------------------------------------------------------------
+# filtros
+# --------------------------------------------------------------------------
+
+
+def abierta(ficha):
+    if not ficha["plazo"]:
+        return False
+    try:
+        return dt.date.fromisoformat(ficha["plazo"]) >= hoy()
+    except ValueError:
+        return False
+
+
+def resolver_codigo(texto_entrada, tabla, nombre):
+    """Acepta el código ('PUB') o el nombre ('en plazo')."""
+    if not texto_entrada:
+        return ""
+    patron = sin_acentos(texto_entrada)
+    for codigo, etiqueta in tabla.items():
+        if sin_acentos(codigo) == patron or sin_acentos(etiqueta) == patron:
+            return codigo
+    coincidencias = [c for c, e in tabla.items() if patron in sin_acentos(e)]
+    if len(coincidencias) == 1:
+        return coincidencias[0]
+    if not coincidencias:
+        raise ErrorLicitaciones(
+            "{} desconocido: {!r}. Válidos: {}".format(
+                nombre, texto_entrada, ", ".join(sorted(tabla))
+            )
+        )
+    raise ErrorLicitaciones(
+        "{} ambiguo: {!r} encaja con {}".format(nombre, texto_entrada, ", ".join(coincidencias))
+    )
+
+
+def filtrar(fichas, args):
+    resultado = fichas
+    if getattr(args, "texto", None):
+        patron = sin_acentos(args.texto)
+        resultado = [
+            f
+            for f in resultado
+            if patron in sin_acentos(f["titulo"]) or patron in sin_acentos(f["organo"])
+        ]
+    if args.organo:
+        patron = sin_acentos(args.organo)
+        resultado = [f for f in resultado if patron in sin_acentos(f["organo"])]
+    if args.lugar:
+        patron = sin_acentos(args.lugar)
+        resultado = [f for f in resultado if patron in sin_acentos(f["lugar"])]
+    if args.cpv:
+        resultado = [f for f in resultado if f["cpv"].startswith(args.cpv.strip())]
+    if args.min_importe is not None:
+        resultado = [f for f in resultado if (f["importe"] or 0) >= args.min_importe]
+    if args.max_importe is not None:
+        resultado = [f for f in resultado if (f["importe"] or 0) <= args.max_importe]
+    if args.estado:
+        codigo = resolver_codigo(args.estado, ESTADOS, "--estado")
+        resultado = [f for f in resultado if f["estado"] == codigo]
+    if args.tipo:
+        codigo = resolver_codigo(args.tipo, TIPOS, "--tipo")
+        resultado = [f for f in resultado if f["tipo"] == codigo]
+    if args.abiertas:
+        resultado = [f for f in resultado if abierta(f)]
+    return resultado
+
+
+# --------------------------------------------------------------------------
+# salida
+# --------------------------------------------------------------------------
+
+
+def fmt_importe(valor):
+    if valor is None:
+        return "—"
+    return "{:,.2f}".format(valor).replace(",", "@").replace(".", ",").replace("@", ".")
+
+
+def recortar(texto_largo, ancho):
+    texto_largo = limpio(texto_largo)
+    return texto_largo if len(texto_largo) <= ancho else texto_largo[: ancho - 1] + "…"
+
+
+def tabla(cabecera, filas, derecha=()):
+    maximos = [max(len(str(f[i])) for f in [cabecera] + filas) for i in range(len(cabecera))]
+    lineas = []
+    for f in [cabecera] + filas:
+        celdas = [
+            str(c).rjust(maximos[i]) if i in derecha else str(c).ljust(maximos[i])
+            for i, c in enumerate(f)
+        ]
+        lineas.append("  ".join(celdas).rstrip())
+    return "\n".join(lineas)
+
+
+def salida(fichas, campos, modo, cabecera, derecha=()):
+    if modo == "json":
+        print(json.dumps([{c: f.get(c) for c in campos} for f in fichas], ensure_ascii=False, indent=2))
+        return
+    if modo == "csv":
+        escritor = csv.writer(sys.stdout, lineterminator="\n")
+        escritor.writerow(campos)
+        for f in fichas:
+            escritor.writerow(["" if f.get(c) is None else f.get(c) for c in campos])
+        return
+
+    def celda(clave, valor):
+        if valor is None:
+            return ""
+        if clave == "importe":
+            return fmt_importe(valor)
+        if clave in ANCHOS_TEXTO:
+            return recortar(valor, ANCHOS_TEXTO[clave])
+        return valor
+
+    print(tabla(cabecera, [[celda(c, f.get(c)) for c in campos] for f in fichas], derecha))
+
+
+def modo_de(args):
+    return "json" if args.json else "csv" if args.csv else "texto"
+
+
+def limitar(fichas, limite):
+    if not limite or limite <= 0:
+        return fichas
+    return fichas[:limite]
+
+
+def aviso_paginas(cuantas):
+    cuantas = max(1, min(cuantas, PAGINAS_MAXIMAS))
+    if cuantas > 1:
+        log(
+            "cada página son unos 10 MB y medio minuto: {} páginas, "
+            "unos {} MB".format(cuantas, cuantas * 10)
+        )
+
+
+# --------------------------------------------------------------------------
+# comandos
+# --------------------------------------------------------------------------
+
+
+def listado(args, texto_busqueda=None):
+    modo = modo_de(args)
+    args.texto = texto_busqueda or getattr(args, "texto", None)
+    if args.max_importe is not None and args.min_importe is not None and args.min_importe > args.max_importe:
+        raise ErrorLicitaciones("--min-importe es mayor que --max-importe")
+    aviso_paginas(args.paginas)
+    fichas = filtrar(leer_paginas(args.paginas, not args.sin_cache), args)
+    if not fichas:
+        log("ninguna licitación que encaje")
+        return 1
+    clave = (lambda f: (f["importe"] or 0)) if args.orden == "importe" else (lambda f: f["fecha"])
+    fichas.sort(key=clave, reverse=True)
+    total = sum(f["importe"] or 0 for f in fichas)
+    log(
+        "{} licitaciones · {} € de importe estimado (sin IVA)".format(
+            "{:,}".format(len(fichas)).replace(",", "."), fmt_importe(total)
+        )
+    )
+    mostradas = limitar(fichas, args.limite)
+    if 0 < len(mostradas) < len(fichas):
+        log("mostrando {} de {}".format(len(mostradas), len(fichas)))
+    salida(
+        mostradas,
+        COLUMNAS,
+        modo,
+        ["fecha", "id", "importe", "estado", "plazo", "tipo", "órgano", "título"],
+        derecha=(2,),
+    )
+    return 0
+
+
+def cmd_ultimas(args):
+    return listado(args)
+
+
+def cmd_buscar(args):
+    return listado(args, texto_busqueda=args.texto)
+
+
+def cmd_detalle(args):
+    modo = modo_de(args)
+    aviso_paginas(args.paginas)
+    buscado = limpio(args.id).upper()
+    fichas = leer_paginas(args.paginas, not args.sin_cache)
+    ficha = None
+    for f in fichas:
+        if limpio(f["id"]).upper() == buscado:
+            ficha = f
+            break
+    if ficha is None:
+        for f in fichas:
+            if buscado and buscado in limpio(f["id"]).upper():
+                ficha = f
+                break
+    if ficha is None:
+        log(
+            "no está en {} {} mirada{}; prueba con --paginas 3".format(
+                args.paginas,
+                "página" if args.paginas == 1 else "páginas",
+                "" if args.paginas == 1 else "s",
+            )
+            if args.paginas < PAGINAS_MAXIMAS
+            else "no aparece"
+        )
+        return 1
+    if modo in ("json", "csv"):
+        campos = [
+            "id", "titulo", "organo", "ciudad", "nif", "importe", "importe_iva", "estado", "tipo",
+            "procedimiento", "cpv", "lugar", "plazo", "hora_limite", "adjudicatario",
+            "importe_adjudicado", "fecha", "enlace",
+        ]
+        salida([ficha], campos, modo, [c.replace("_", " ") for c in campos])
+        return 0
+    filas = [
+        ("Licitación", ficha["id"]),
+        ("Título", ficha["titulo"]),
+        ("Órgano", ficha["organo"]),
+        ("NIF", ficha["nif"]),
+        ("Ciudad", ficha["ciudad"]),
+        ("Lugar de ejecución", ficha["lugar"]),
+        ("Estado", "{} ({})".format(codigo_legible(ficha["estado"], ESTADOS), ficha["estado"])),
+        ("Tipo", "{} ({})".format(codigo_legible(ficha["tipo"], TIPOS), ficha["tipo"])),
+        ("Procedimiento", "{} ({})".format(codigo_legible(ficha["procedimiento"], PROCEDIMIENTOS), ficha["procedimiento"])),
+        ("CPV", ficha["cpv"]),
+        ("Importe sin IVA", fmt_importe(ficha["importe"])),
+        ("Importe con IVA", fmt_importe(ficha["importe_iva"])),
+        ("Plazo", (ficha["plazo"] + " " + ficha["hora_limite"]).strip() or "—"),
+        ("Adjudicatario", ficha["adjudicatario"] or "—"),
+        ("Importe adjudicado", fmt_importe(ficha["importe_adjudicado"])),
+        ("Actualizado", ficha["fecha"]),
+        ("Enlace", ficha["enlace"]),
+    ]
+    ancho = max(len(c) for c, _ in filas)
+    for clave, valor in filas:
+        print("{}  {}".format(clave.ljust(ancho), valor))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="licitaciones",
+        description="Licitaciones publicadas en la Plataforma de Contratación del Sector Público.",
+    )
+    sub = parser.add_subparsers(dest="comando", required=True)
+
+    def comun(p):
+        p.add_argument("--paginas", type=int, default=PAGINAS_POR_DEFECTO, metavar="N",
+                       help="páginas del feed a recorrer hacia atrás (1 por defecto)")
+        p.add_argument("--limite", type=int, default=None, metavar="N", help="número máximo de filas")
+        p.add_argument("--sin-cache", action="store_true", dest="sin_cache",
+                       help="no reutiliza la copia descargada (dura {} minutos)".format(CACHE_MINUTOS))
+        grupo = p.add_mutually_exclusive_group()
+        grupo.add_argument("--json", action="store_true", help="salida JSON")
+        grupo.add_argument("--csv", action="store_true", help="salida CSV")
+
+    def filtros(p):
+        p.add_argument("--organo", metavar="TEXTO", help="filtra por órgano de contratación")
+        p.add_argument("--lugar", metavar="TEXTO", help="filtra por lugar de ejecución")
+        p.add_argument("--cpv", metavar="PREFIJO", help="filtra por código CPV (prefijo)")
+        p.add_argument("--min-importe", type=float, dest="min_importe", metavar="EUROS",
+                       help="importe estimado mínimo, sin IVA")
+        p.add_argument("--max-importe", type=float, dest="max_importe", metavar="EUROS",
+                       help="importe estimado máximo, sin IVA")
+        p.add_argument("--estado", metavar="CODIGO", help="estado (PUB, ADJ, RES, EV, PRE, ANUL o su nombre)")
+        p.add_argument("--tipo", metavar="CODIGO", help="tipo de contrato (1, 2, 3 o su nombre)")
+        p.add_argument("--abiertas", action="store_true", help="solo las que tienen el plazo abierto")
+        p.add_argument("--orden", choices=("fecha", "importe"), default="fecha",
+                       help="orden de la lista (fecha por defecto)")
+
+    p = sub.add_parser("ultimas", help="lo publicado en el feed")
+    filtros(p)
+    comun(p)
+    p.set_defaults(func=cmd_ultimas)
+
+    p = sub.add_parser("buscar", help="busca por texto en el título o el órgano")
+    p.add_argument("texto", metavar="TEXTO")
+    filtros(p)
+    comun(p)
+    p.set_defaults(func=cmd_buscar)
+
+    p = sub.add_parser("detalle", help="ficha de una licitación")
+    p.add_argument("id", metavar="ID", help="id de licitación, por ejemplo 3038056Y")
+    p.add_argument("--paginas", type=int, default=PAGINAS_POR_DEFECTO, metavar="N")
+    p.add_argument("--sin-cache", action="store_true", dest="sin_cache",
+                   help="no reutiliza la copia descargada (dura {} minutos)".format(CACHE_MINUTOS))
+    grupo = p.add_mutually_exclusive_group()
+    grupo.add_argument("--json", action="store_true", help="salida JSON")
+    grupo.add_argument("--csv", action="store_true", help="salida CSV")
+    p.set_defaults(func=cmd_detalle)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ErrorLicitaciones as exc:
+        log("error: {}".format(exc))
+        return 2
+    except BrokenPipeError:
+        return 0
+    except OSError as exc:
+        log("error de red: {}".format(exc))
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
